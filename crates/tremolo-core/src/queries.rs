@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use crate::models::{Article, ArticleHeadline};
@@ -40,14 +41,25 @@ pub async fn get_article_by_id(pool: &PgPool, id: &str) -> Result<Option<Article
     .await
 }
 
+/// Search parameters for full-text headline search.
+#[derive(Debug, Default)]
+pub struct SearchParams<'a> {
+    pub query: &'a str,
+    pub topics: Option<&'a [String]>,
+    pub region: Option<&'a str>,
+    pub sources: Option<&'a [String]>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
 pub async fn search_articles(
     pool: &PgPool,
-    query: &str,
-    limit: i64,
-    offset: i64,
+    params: &SearchParams<'_>,
 ) -> Result<Vec<ArticleHeadline>, sqlx::Error> {
-    let limit = limit.clamp(1, 100);
-    let offset = offset.max(0);
+    let limit = params.limit.clamp(1, 100);
+    let offset = params.offset.max(0);
 
     sqlx::query_as::<_, ArticleHeadline>(
         r#"
@@ -55,13 +67,40 @@ pub async fn search_articles(
         SELECT a.id, a.title, a.source_id, a.topics, a.region, a.published_at
         FROM articles a, q
         WHERE a.tsv @@ q.tsq
+          AND ($4::text[] IS NULL OR a.topics && $4)
+          AND ($5::text IS NULL OR a.region = $5)
+          AND ($6::text[] IS NULL OR a.source_id = ANY($6))
+          AND ($7::timestamptz IS NULL OR a.published_at >= $7)
+          AND ($8::timestamptz IS NULL OR a.published_at <= $8)
         ORDER BY ts_rank(a.tsv, q.tsq) DESC
         LIMIT $2 OFFSET $3
         "#,
     )
-    .bind(query)
+    .bind(params.query)
     .bind(limit)
     .bind(offset)
+    .bind(params.topics)
+    .bind(params.region)
+    .bind(params.sources)
+    .bind(params.from)
+    .bind(params.to)
     .fetch_all(pool)
+    .await
+}
+
+/// Get a single headline by ID (lightweight projection).
+pub async fn get_headline_by_id(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<ArticleHeadline>, sqlx::Error> {
+    sqlx::query_as::<_, ArticleHeadline>(
+        r#"
+        SELECT id, title, source_id, topics, region, published_at
+        FROM articles
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
     .await
 }

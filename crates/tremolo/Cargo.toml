@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 tremolo-core = { path = "../tremolo-core" }
+tremolo-aggregator = { path = "../tremolo-aggregator" }
+tremolo-server = { path = "../tremolo-server" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -7,9 +7,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = tremolo_core::config::TremoloConfig::from_env()?;
     tracing::info!("tremolo-server starting");
 
-    let _pool = tremolo_core::create_pool(&config.database_url).await?;
-    tracing::info!("database connected");
+    let pool = tremolo_core::create_pool(&config.database_url).await?;
+    tremolo_core::run_migrations(&pool).await?;
+    tracing::info!("database ready");
 
-    // Phase 3: start Axum server here
-    Ok(())
+    tremolo_server::serve(pool, &config).await
 }

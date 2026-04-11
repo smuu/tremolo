@@ -204,7 +204,8 @@ async fn full_text_search_finds_inserted_articles() {
     }
 
     // Search for climate articles
-    let results = tremolo_core::queries::search_articles(&pool, "climate", 10, 0).await.unwrap();
+    let params = tremolo_core::SearchParams { query: "climate", limit: 10, ..Default::default() };
+    let results = tremolo_core::queries::search_articles(&pool, &params).await.unwrap();
     assert!(!results.is_empty(), "search for 'climate' should find results");
     assert!(
         results[0].title.to_lowercase().contains("climate"),
@@ -212,7 +213,8 @@ async fn full_text_search_finds_inserted_articles() {
     );
 
     // Search for football
-    let results = tremolo_core::queries::search_articles(&pool, "football", 10, 0).await.unwrap();
+    let params = tremolo_core::SearchParams { query: "football", limit: 10, ..Default::default() };
+    let results = tremolo_core::queries::search_articles(&pool, &params).await.unwrap();
     assert!(!results.is_empty(), "search for 'football' should find results");
 }
 
