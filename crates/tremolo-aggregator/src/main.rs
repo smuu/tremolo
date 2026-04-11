@@ -8,11 +8,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("tremolo-aggregator starting");
 
     let pool = tremolo_core::create_pool(&config.database_url).await?;
-    tracing::info!("database connected");
+    tremolo_core::run_migrations(&pool).await?;
+    tracing::info!("database connected, migrations applied");
 
     let sources = tremolo_core::sources::get_enabled_sources(&pool).await?;
     tracing::info!(count = sources.len(), "loaded sources");
 
-    // Phase 2: start scheduler loop here
+    if sources.is_empty() {
+        tracing::warn!("no enabled sources found, nothing to poll");
+        return Ok(());
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+
+    tokio::spawn(async move {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "ctrl+c listener failed");
+        } else {
+            tracing::info!("ctrl+c received, initiating shutdown");
+        }
+        let _ = shutdown_tx.send(());
+    });
+
+    tremolo_aggregator::scheduler::run(pool, sources, shutdown_rx).await?;
+
+    tracing::info!("tremolo-aggregator stopped");
     Ok(())
 }

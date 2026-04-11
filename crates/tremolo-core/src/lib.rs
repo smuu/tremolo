@@ -6,3 +6,4 @@ pub mod sources;
 
 pub use db::{create_pool, health_check, run_migrations};
 pub use models::{Article, ArticleHeadline, Source};
+pub use sqlx::PgPool;

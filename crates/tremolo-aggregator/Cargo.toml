@@ -6,8 +6,19 @@ license.workspace = true
 
 [dependencies]
 tremolo-core = { path = "../tremolo-core" }
+chrono = { workspace = true }
 feed-rs = { workspace = true }
+hex = { workspace = true }
 reqwest = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+ulid = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+wiremock = { workspace = true }
+sqlx = { workspace = true }
