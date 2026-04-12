@@ -23,29 +23,12 @@ pub type PaymentHandler = Mpp<
     TempoSessionMethod<mpp::server::TempoProvider>,
 >;
 
-// ---------------------------------------------------------------------------
-// Pricing constants (all in one place)
-// ---------------------------------------------------------------------------
-
-/// Search query charge: $0.001.
-pub const SEARCH_CHARGE: &str = "0.001";
-/// Article detail charge: $0.005.
-pub const ARTICLE_CHARGE: &str = "0.005";
-/// Cost per headline in the SSE stream: $0.0001 = 100 base units (6 decimals).
-pub const HEADLINE_TICK_COST: u128 = 100;
-/// Pre-formatted string version (avoids per-request `.to_string()` allocation).
-pub const HEADLINE_TICK_COST_STR: &str = "100";
 /// pathUSD token address on Tempo.
 pub const PATHUSD: &str = "0x20c0000000000000000000000000000000000000";
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
-/// Parse a comma-separated query parameter into a `Vec<String>`.
-pub fn parse_csv(value: Option<&str>) -> Option<Vec<String>> {
-    value.map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
-}
 
 /// Run a handler behind an optional charge gate.
 ///
@@ -80,24 +63,71 @@ where
 
 /// Initialize the MPP payment handler from config.
 ///
-/// Returns `None` if the required config (`recipient`) is not set,
-/// allowing the server to run in free mode for development.
+/// Returns `None` when `config.paid` is false (free mode), or when a
+/// required configuration value is missing/invalid (logged as an error).
 pub fn init_payments(config: &TremoloConfig) -> Option<(PaymentHandler, Arc<SessionChannelStore>)> {
+    if !config.paid {
+        tracing::info!("running in FREE mode (TREMOLO_PAID not set)");
+        return None;
+    }
+
     let recipient = match config.recipient.as_deref() {
         Some(r) => r,
         None => {
-            tracing::warn!(
-                "TREMOLO_RECIPIENT not set — running in FREE mode, all endpoints are unpaid"
-            );
+            tracing::error!("TREMOLO_PAID=true but TREMOLO_RECIPIENT is not set");
             return None;
         }
     };
 
-    let base =
-        Mpp::create(tempo(TempoConfig { recipient }).rpc_url(&config.rpc_url).fee_payer(true))
-            .inspect_err(|e| tracing::error!(error = %e, "failed to create MPP handler"))
-            .ok()?;
+    let secret_key = match config.secret_key.as_deref() {
+        Some(k) => k,
+        None => {
+            tracing::error!("TREMOLO_PAID=true but TREMOLO_SECRET_KEY is not set");
+            return None;
+        }
+    };
 
+    let mut builder = tempo(TempoConfig { recipient })
+        .rpc_url(&config.rpc_url)
+        .secret_key(secret_key)
+        .chain_id(config.chain_id);
+
+    // Enable fee sponsorship when explicitly opted in via TREMOLO_FEE_PAYER=true.
+    // Requires TREMOLO_SECRET_KEY to be set — the signer's account must hold enough
+    // pathUSD to cover gas fees on behalf of clients.
+    if config.fee_payer {
+        match config.secret_key.as_deref() {
+            Some(key_hex) => match key_hex.parse::<alloy::signers::local::PrivateKeySigner>() {
+                Ok(signer) => {
+                    tracing::info!(
+                        address = %signer.address(),
+                        "fee sponsorship enabled"
+                    );
+                    builder = builder.fee_payer(true).fee_payer_signer(signer);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "TREMOLO_FEE_PAYER=true but TREMOLO_SECRET_KEY is invalid");
+                    return None;
+                }
+            },
+            None => {
+                tracing::error!("TREMOLO_FEE_PAYER=true but TREMOLO_SECRET_KEY is not set");
+                return None;
+            }
+        }
+    }
+
+    let base = Mpp::create(builder)
+        .inspect_err(|e| tracing::error!(error = %e, "failed to create MPP handler"))
+        .ok()?;
+
+    // TODO: the mpp crate only provides an in-memory store (`InMemoryChannelStore`
+    // aliased as `SessionChannelStore`). All channel state is lost on restart.
+    // There is no `FileChannelStore`, `SqlChannelStore`, or similar persistent
+    // implementation. Until the mpp crate exposes a persistent store, this is a
+    // known limitation: clients must re-open their payment channels after a
+    // server restart.
+    tracing::warn!("payment channel state is in-memory only; all channels will be lost on restart");
     let store = Arc::new(SessionChannelStore::new());
 
     let provider = mpp::server::tempo_provider(&config.rpc_url)
@@ -105,7 +135,17 @@ pub fn init_payments(config: &TremoloConfig) -> Option<(PaymentHandler, Arc<Sess
         .ok()?;
 
     let chain_id = config.chain_id;
-    let escrow: Address = config.escrow_address.parse().ok()?;
+    let escrow: Address = config
+        .escrow_address
+        .parse()
+        .map_err(|e| {
+            tracing::error!(
+                address = %config.escrow_address,
+                error = %e,
+                "TREMOLO_ESCROW_ADDRESS is not a valid Ethereum address"
+            );
+        })
+        .ok()?;
 
     let session_method = TempoSessionMethod::new(
         provider,

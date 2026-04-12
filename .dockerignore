@@ -1,0 +1,7 @@
+target/
+.git/
+.env
+*.md
+LICENSE-*
+clippy.toml
+.rustfmt.toml

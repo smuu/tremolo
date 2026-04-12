@@ -71,31 +71,28 @@ pub(crate) fn validate_feed_url(raw: &str) -> Result<Url, FetchError> {
 
 /// Check if an IP should be blocked (loopback, private, link-local).
 fn is_blocked_ip(ip: IpAddr) -> bool {
-    ip.is_loopback() || is_private_ip(ip) || is_link_local(ip)
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    v4.is_loopback() || v4.is_private() || v4.is_link_local()
-}
-
-/// Check if an IP is in a private/reserved range, including IPv4-mapped and
-/// 6to4 IPv6 addresses that embed private IPv4 addresses.
-fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V4(v4) => is_blocked_v4(v4),
         IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
             let octets = v6.octets();
             // ULA (fc00::/7)
             if octets[0] == 0xfc || octets[0] == 0xfd {
                 return true;
             }
-            // IPv4-mapped (::ffff:0:0/96)
+            // Link-local (fe80::/10)
+            if octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80 {
+                return true;
+            }
+            // IPv4-mapped (::ffff:0:0/96) — check embedded v4
             if octets[..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff {
                 return is_blocked_v4(Ipv4Addr::new(
                     octets[12], octets[13], octets[14], octets[15],
                 ));
             }
-            // 6to4 (2002::/16)
+            // 6to4 (2002::/16) — check embedded v4
             if octets[0] == 0x20 && octets[1] == 0x02 {
                 return is_blocked_v4(Ipv4Addr::new(octets[2], octets[3], octets[4], octets[5]));
             }
@@ -104,11 +101,16 @@ fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_link_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.octets()[0] == 0xfe && (v6.octets()[1] & 0xc0) == 0x80,
-    }
+/// Single-source IPv4 block check: loopback, private, link-local, CGNAT.
+fn is_blocked_v4(v4: Ipv4Addr) -> bool {
+    v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat(v4) || v4.octets()[0] == 0 // 0.0.0.0/8 ("this" network)
+}
+
+/// RFC 6598 shared address space (100.64.0.0/10).
+/// Covers CGNAT ranges and Alibaba Cloud metadata at 100.100.100.200.
+fn is_cgnat(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
 }
 
 /// Build a `reqwest::Client` with SSRF-safe redirect policy, timeouts, and
@@ -142,10 +144,10 @@ pub async fn fetch_and_parse(
     client: &reqwest::Client,
     source: &Source,
 ) -> Result<Vec<Article>, FetchError> {
-    validate_feed_url(&source.feed_url)?;
+    let validated_url = validate_feed_url(&source.feed_url)?;
 
     let response = client
-        .get(&source.feed_url)
+        .get(validated_url.as_str())
         .send()
         .await
         .and_then(|r| r.error_for_status())
@@ -192,6 +194,7 @@ pub fn parse_feed_bytes(bytes: &[u8], source: &Source) -> Result<Vec<Article>, F
 }
 
 fn normalize_entry(entry: &feed_rs::model::Entry, source: &Source) -> Option<Article> {
+    let now = Utc::now();
     let link = entry.links.first()?;
     let raw_url = &link.href;
 
@@ -218,9 +221,8 @@ fn normalize_entry(entry: &feed_rs::model::Entry, source: &Source) -> Option<Art
     let topics = classifier::classify_topics(&title, body.as_deref());
     let topics = if topics.is_empty() { source.default_topics.clone() } else { topics };
 
-    let published_at = entry.published.or(entry.updated).unwrap_or_else(Utc::now);
+    let published_at = entry.published.or(entry.updated).unwrap_or(now);
 
-    // Hash using the already-parsed URL to avoid re-parsing.
     let url_hash = url_hash_from_parsed(&parsed);
 
     Some(Article {
@@ -234,7 +236,7 @@ fn normalize_entry(entry: &feed_rs::model::Entry, source: &Source) -> Option<Art
         topics,
         region: source.region.clone(),
         published_at,
-        ingested_at: Utc::now(),
+        ingested_at: now,
     })
 }
 
@@ -243,11 +245,14 @@ fn normalize_entry(entry: &feed_rs::model::Entry, source: &Source) -> Option<Art
 /// Canonicalization: lowercase scheme+host (done by `Url::parse`), strip
 /// trailing slash from path. Paths are case-sensitive per RFC 3986.
 fn url_hash_from_parsed(parsed: &Url) -> String {
-    let mut canonical = parsed.clone();
-    let path = canonical.path().trim_end_matches('/').to_owned();
-    canonical.set_path(&path);
-    let digest = Sha256::digest(canonical.as_str().as_bytes());
-    hex::encode(digest)
+    let s = parsed.as_str();
+    // Strip trailing slash from path only (not after query/fragment).
+    let canonical = if parsed.query().is_none() && parsed.fragment().is_none() {
+        s.trim_end_matches('/')
+    } else {
+        s
+    };
+    hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
 #[cfg(test)]
@@ -450,6 +455,22 @@ mod tests {
     fn rejects_6to4_private_ipv6() {
         assert!(validate_feed_url("http://[2002:a00:1::]/feed").is_err());
         assert!(validate_feed_url("http://[2002:7f00:1::]/feed").is_err());
+    }
+
+    #[test]
+    fn rejects_cgnat_range() {
+        assert!(validate_feed_url("http://100.64.0.1/feed").is_err());
+        assert!(validate_feed_url("http://100.127.255.254/feed").is_err());
+    }
+
+    #[test]
+    fn rejects_alibaba_metadata_ip() {
+        assert!(validate_feed_url("http://100.100.100.200/latest/meta-data").is_err());
+    }
+
+    #[test]
+    fn rejects_this_network() {
+        assert!(validate_feed_url("http://0.0.0.1/feed").is_err());
     }
 
     #[test]

@@ -5,20 +5,80 @@ use axum::response::{IntoResponse, Response};
 use mpp::protocol::core::headers::{
     extract_payment_scheme, format_www_authenticate, parse_authorization,
 };
+use mpp::protocol::methods::tempo::SessionReceipt;
 use mpp::server::SessionChallengeOptions;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use tokio_stream::StreamExt;
 
+use std::time::Duration;
+
 use crate::AppState;
 use crate::error::ProblemDetails;
-use crate::payments::{self, HEADLINE_TICK_COST, HEADLINE_TICK_COST_STR, PATHUSD};
+use crate::payments::{self, PATHUSD};
+use crate::query_helpers;
+
+/// SSE comment sent periodically to keep the connection alive.
+/// SSE comments (lines starting with `:`) are ignored by conforming parsers
+/// and are not charged by the MPP metering layer.
+const SSE_KEEPALIVE: &str = ": keepalive\n\n";
+
+/// Interval between keep-alive comments.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// OpenAI-compatible SSE envelope — avoids double serialization via `serde_json::json!`.
+#[derive(Serialize)]
+struct SseChunk<'a> {
+    choices: [SseChoice<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct SseChoice<'a> {
+    delta: SseDelta<'a>,
+    index: u8,
+}
+
+#[derive(Serialize)]
+struct SseDelta<'a> {
+    content: &'a str,
+}
+
+impl<'a> SseChunk<'a> {
+    fn new(content: &'a str) -> Self {
+        Self { choices: [SseChoice { delta: SseDelta { content }, index: 0 }] }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct StreamQuery {
     pub topics: Option<String>,
     pub region: Option<String>,
     pub sources: Option<String>,
+}
+
+/// Extract channelId from credential payload, falling back to receipt reference.
+fn resolve_channel_id<'a>(
+    credential: &'a mpp::protocol::core::PaymentCredential,
+    receipt: &'a mpp::protocol::core::Receipt,
+) -> &'a str {
+    credential.payload.get("channelId").and_then(|v| v.as_str()).unwrap_or(&receipt.reference)
+}
+
+/// Build a base64url-encoded SessionReceipt header value.
+///
+/// Returns `Err` if the receipt cannot be serialized (structurally unlikely
+/// but avoids silently producing an empty receipt header).
+fn build_receipt_header(
+    timestamp: &str,
+    challenge_id: &str,
+    channel_id: &str,
+) -> Result<String, ProblemDetails> {
+    let session_receipt = SessionReceipt::new(timestamp, challenge_id, channel_id, "0", "0");
+    let receipt_json = serde_json::to_string(&session_receipt).map_err(|e| {
+        tracing::error!(error = %e, "failed to serialize session receipt");
+        ProblemDetails::internal("payment receipt serialization failed")
+    })?;
+    Ok(mpp::protocol::core::types::base64url_encode(receipt_json.as_bytes()))
 }
 
 pub async fn stream_headlines(
@@ -52,7 +112,7 @@ async fn handle_paid_stream(
             let challenge = pay
                 .handler
                 .session_challenge_with_details(
-                    HEADLINE_TICK_COST_STR,
+                    &state.pricing.headline_tick_cost_str,
                     PATHUSD,
                     recipient,
                     SessionChallengeOptions {
@@ -85,29 +145,50 @@ async fn handle_paid_stream(
         ProblemDetails::bad_request("session verification failed")
     })?;
 
-    // Management response (open/close/topUp) — return directly
-    if let Some(mgmt) = result.management_response {
-        let receipt_header =
-            mpp::protocol::core::headers::format_receipt(&result.receipt).unwrap_or_default();
-        let body = serde_json::to_string(&mgmt).map_err(|e| {
-            tracing::error!(error = %e, "failed to serialize management response");
-            ProblemDetails::internal("payment response serialization failed")
-        })?;
-        let mut response = (StatusCode::OK, body).into_response();
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
-        if let Ok(val) = axum::http::HeaderValue::from_str(&receipt_header) {
-            response
-                .headers_mut()
-                .insert(mpp::protocol::core::headers::PAYMENT_RECEIPT_HEADER, val);
+    // Management response (open/close/topUp).
+    // The credential payload's `action` field indicates the operation type.
+    // For channel-open: skip returning the management JSON — the channel is now
+    // registered in the store, so we fall through to start the SSE stream
+    // immediately. This lets clients stream from the very first request without
+    // needing a separate follow-up voucher request.
+    // For close/topUp: return the management response as JSON (no stream to start).
+    if let Some(ref mgmt) = result.management_response {
+        let action = credential.payload.get("action").and_then(|a| a.as_str());
+        let is_close_or_topup = matches!(action, Some("close") | Some("topUp"));
+
+        if is_close_or_topup {
+            let channel_id = resolve_channel_id(&credential, &result.receipt);
+            let receipt_header = build_receipt_header(
+                &result.receipt.timestamp,
+                &credential.challenge.id,
+                channel_id,
+            )?;
+            let body = serde_json::to_string(&mgmt).map_err(|e| {
+                tracing::error!(error = %e, "failed to serialize management response");
+                ProblemDetails::internal("payment response serialization failed")
+            })?;
+            let mut response = (StatusCode::OK, body).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            if let Ok(val) = axum::http::HeaderValue::from_str(&receipt_header) {
+                response
+                    .headers_mut()
+                    .insert(mpp::protocol::core::headers::PAYMENT_RECEIPT_HEADER, val);
+            }
+            return Ok(response);
         }
-        return Ok(response);
     }
 
-    // Content request (voucher) — start metered SSE stream
-    let channel_id = result.receipt.reference.clone();
+    // Channel is open (or voucher) — start metered SSE stream.
+    let channel_id = resolve_channel_id(&credential, &result.receipt).to_string();
     let challenge_id = credential.challenge.id.clone();
+
+    tracing::info!(channel_id = %channel_id, "starting paid SSE stream");
+
+    let receipt_header =
+        build_receipt_header(&result.receipt.timestamp, &challenge_id, &channel_id)?;
 
     let headline_stream = build_headline_generator(state, query).await?;
 
@@ -115,24 +196,21 @@ async fn handle_paid_stream(
         store: pay.store.clone(),
         channel_id,
         challenge_id,
-        tick_cost: HEADLINE_TICK_COST,
+        tick_cost: state.pricing.headline_tick_cost,
         generate: headline_stream,
         poll_interval_ms: 100,
     });
 
-    let body_stream = async_stream::stream! {
-        let mut event_stream = std::pin::pin!(event_stream);
-        while let Some(event) = StreamExt::next(&mut event_stream).await {
-            yield Ok::<_, std::convert::Infallible>(event);
-        }
-    };
-
-    let mut response = Body::from_stream(body_stream).into_response();
+    let mut response = body_with_keepalive(Box::pin(event_stream)).into_response();
     for (k, v) in mpp::server::sse::sse_headers() {
-        response.headers_mut().insert(
-            axum::http::HeaderName::from_static(k),
-            axum::http::HeaderValue::from_static(v),
-        );
+        if let Ok(name) = axum::http::HeaderName::from_bytes(k.as_bytes())
+            && let Ok(value) = axum::http::HeaderValue::from_str(v)
+        {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    if let Ok(val) = axum::http::HeaderValue::from_str(&receipt_header) {
+        response.headers_mut().insert(mpp::protocol::core::headers::PAYMENT_RECEIPT_HEADER, val);
     }
     Ok(response)
 }
@@ -154,8 +232,8 @@ async fn build_headline_generator(
 
     let pool = state.pool.clone();
     let metrics = state.metrics.clone();
-    let topics = payments::parse_csv(query.topics.as_deref());
-    let sources = payments::parse_csv(query.sources.as_deref());
+    let topics = query_helpers::parse_csv(query.topics.as_deref());
+    let sources = query_helpers::parse_csv(query.sources.as_deref());
     let region = query.region.clone();
 
     let stream = async_stream::stream! {
@@ -184,7 +262,12 @@ async fn build_headline_generator(
 
                         if let Ok(json) = serde_json::to_string(&h) {
                             metrics.headlines_streamed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            yield json;
+                            // Wrap in OpenAI-compatible streaming format so
+                            // tempo-request's SSE parser can extract the content.
+                            let wrapped = SseChunk::new(&json);
+                            if let Ok(out) = serde_json::to_string(&wrapped) {
+                                yield out;
+                            }
                         }
                     }
                 }
@@ -199,26 +282,54 @@ async fn build_headline_generator(
     Ok(Box::pin(stream))
 }
 
+/// Wrap a stream of SSE event strings into an HTTP body with periodic keep-alive comments.
+///
+/// The input stream should yield fully-formed SSE events (including `event:`, `data:`, and
+/// trailing `\n\n`). Keep-alive comments (`: keepalive\n\n`) are interleaved every
+/// [`KEEPALIVE_INTERVAL`] to prevent idle timeouts without charging the client.
+fn body_with_keepalive(
+    event_stream: std::pin::Pin<Box<dyn futures::Stream<Item = String> + Send>>,
+) -> Body {
+    let body_stream = async_stream::stream! {
+        let mut event_stream = std::pin::pin!(event_stream);
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.tick().await; // consume the immediate first tick
+        loop {
+            tokio::select! {
+                maybe_event = StreamExt::next(&mut event_stream) => {
+                    match maybe_event {
+                        Some(event) => yield Ok::<_, std::convert::Infallible>(event),
+                        None => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    yield Ok(SSE_KEEPALIVE.to_string());
+                }
+            }
+        }
+    };
+    Body::from_stream(body_stream)
+}
+
 /// Free (unpaid) SSE stream.
 async fn free_stream(state: &AppState, query: &StreamQuery) -> Result<Response, ProblemDetails> {
     let headline_stream = build_headline_generator(state, query).await?;
 
-    let body_stream = async_stream::stream! {
+    // Wrap raw JSON strings into SSE event frames.
+    let sse_stream = async_stream::stream! {
         let mut stream = std::pin::pin!(headline_stream);
         while let Some(json) = StreamExt::next(&mut stream).await {
-            let event = format!("event: headline\ndata: {json}\n\n");
-            yield Ok::<_, std::convert::Infallible>(event);
+            yield format!("event: message\ndata: {json}\n\n");
         }
     };
 
-    let body = Body::from_stream(body_stream);
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache, no-transform"),
-            (header::CONNECTION, "keep-alive"),
-        ],
-        body,
-    )
-        .into_response())
+    let mut response = body_with_keepalive(Box::pin(sse_stream)).into_response();
+    for (k, v) in mpp::server::sse::sse_headers() {
+        if let Ok(name) = axum::http::HeaderName::from_bytes(k.as_bytes())
+            && let Ok(value) = axum::http::HeaderValue::from_str(v)
+        {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    Ok(response)
 }

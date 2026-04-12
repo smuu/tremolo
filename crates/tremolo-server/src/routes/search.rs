@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::error::ProblemDetails;
 use crate::payments;
+use crate::query_helpers;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
@@ -28,7 +29,7 @@ pub async fn search(
     let result = payments::charge_or_free(
         &state.payments,
         &headers,
-        payments::SEARCH_CHARGE,
+        &state.pricing.search_charge,
         "Full-text headline search",
         || execute_search(&state, &query),
     )
@@ -54,8 +55,8 @@ async fn execute_search(state: &AppState, query: &SearchQuery) -> Result<Respons
         return Err(ProblemDetails::bad_request("parameter q must not exceed 500 characters"));
     }
 
-    let topics = payments::parse_csv(query.topics.as_deref());
-    let sources = payments::parse_csv(query.sources.as_deref());
+    let topics = query_helpers::parse_csv(query.topics.as_deref());
+    let sources = query_helpers::parse_csv(query.sources.as_deref());
 
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).clamp(0, 10_000);

@@ -11,14 +11,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tremolo_core::run_migrations(&pool).await?;
     tracing::info!("database connected, migrations applied");
 
-    let sources = tremolo_core::sources::get_enabled_sources(&pool).await?;
-    tracing::info!(count = sources.len(), "loaded sources");
-
-    if sources.is_empty() {
-        tracing::warn!("no enabled sources found, nothing to poll");
-        return Ok(());
-    }
-
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
 
     tokio::spawn(async move {
@@ -31,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let metrics = std::sync::Arc::new(tremolo_core::Metrics::default());
-    tremolo_aggregator::scheduler::run(pool, sources, metrics, shutdown_rx).await?;
+    tremolo_aggregator::run_with_shutdown(pool, metrics, shutdown_rx).await?;
 
     tracing::info!("tremolo-aggregator stopped");
     Ok(())

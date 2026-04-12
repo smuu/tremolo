@@ -5,6 +5,7 @@
 //!
 //! Run with: `cargo test -p tremolo-server --test api_test`
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -37,12 +38,70 @@ fn app(pool: PgPool) -> axum::Router {
     tremolo_server::router(tremolo_server::AppState {
         pool,
         payments: None,
-        metrics: std::sync::Arc::new(tremolo_core::Metrics::default()),
+        metrics: Arc::new(tremolo_core::Metrics::default()),
         network: tremolo_server::NetworkConfig {
             rpc_url: "https://rpc.moderato.tempo.xyz".to_string(),
             chain_id: 42431,
         },
+        pricing: tremolo_core::config::Pricing::default(),
     })
+}
+
+fn internal_app(pool: PgPool) -> axum::Router {
+    tremolo_server::internal_router(tremolo_server::AppState {
+        pool,
+        payments: None,
+        metrics: Arc::new(tremolo_core::Metrics::default()),
+        network: tremolo_server::NetworkConfig {
+            rpc_url: "https://rpc.moderato.tempo.xyz".to_string(),
+            chain_id: 42431,
+        },
+        pricing: tremolo_core::config::Pricing::default(),
+    })
+}
+
+/// Build the app with MPP payments enabled (paid mode).
+///
+/// Uses `init_payments` with a test config. The RPC URL points to the real
+/// Tempo testnet but is never hit in these tests because we only exercise
+/// the 402 challenge flow (no credential) and credential rejection (HMAC
+/// mismatch). On-chain verification is NOT tested here.
+fn paid_state(pool: PgPool) -> tremolo_server::AppState {
+    let config = tremolo_core::config::TremoloConfig {
+        database_url: String::new(),
+        mode: tremolo_core::config::Mode::Server,
+        paid: true,
+        secret_key: Some("test-secret-key-for-integration-tests".to_string()),
+        recipient: Some("0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2".to_string()),
+        fee_payer: false,
+        demo: false,
+        listen_addr: "0.0.0.0:0".to_string(),
+        internal_addr: "0.0.0.0:0".to_string(),
+        rpc_url: "https://rpc.moderato.tempo.xyz".to_string(),
+        escrow_address: "0x5555555555555555555555555555555555555555".to_string(),
+        chain_id: 42431,
+        pricing: tremolo_core::config::Pricing::default(),
+    };
+
+    let (handler, store) = tremolo_server::payments::init_payments(&config)
+        .expect("init_payments should succeed with test config");
+
+    let payment_state = Some(Arc::new(tremolo_server::PaymentState { handler, store }));
+
+    tremolo_server::AppState {
+        pool,
+        payments: payment_state,
+        metrics: Arc::new(tremolo_core::Metrics::default()),
+        network: tremolo_server::NetworkConfig {
+            rpc_url: config.rpc_url,
+            chain_id: config.chain_id,
+        },
+        pricing: config.pricing,
+    }
+}
+
+fn paid_app(pool: PgPool) -> axum::Router {
+    tremolo_server::router(paid_state(pool))
 }
 
 fn make_article(
@@ -116,7 +175,7 @@ fn get(uri: &str) -> Request<Body> {
 #[serial]
 async fn healthz_returns_ok() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/healthz")).await.unwrap();
+    let resp = internal_app(pool).oneshot(get("/healthz")).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
@@ -375,16 +434,18 @@ async fn stream_emits_headline_on_notify() {
 
     let event_text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
     assert!(
-        event_text.starts_with("event: headline\ndata: "),
-        "SSE event should start with 'event: headline\\ndata: ', got: {event_text}"
+        event_text.starts_with("event: message\ndata: "),
+        "SSE event should start with 'event: message\\ndata: ', got: {event_text}"
     );
 
-    // Parse the data payload as JSON
+    // Parse the data payload as OpenAI-compatible JSON
     let data_line = event_text.lines().find(|l| l.starts_with("data: ")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&data_line[6..]).unwrap();
-    assert_eq!(json["id"], *article_id);
-    assert!(json["title"].is_string());
-    assert!(json["source_id"].is_string());
+    let content_str = json["choices"][0]["delta"]["content"].as_str().unwrap();
+    let headline: serde_json::Value = serde_json::from_str(content_str).unwrap();
+    assert_eq!(headline["id"], *article_id);
+    assert!(headline["title"].is_string());
+    assert!(headline["source_id"].is_string());
 }
 
 #[tokio::test]
@@ -422,8 +483,10 @@ async fn stream_filters_by_topic() {
     let event_text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
     let data_line = event_text.lines().find(|l| l.starts_with("data: ")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&data_line[6..]).unwrap();
+    let content_str = json["choices"][0]["delta"]["content"].as_str().unwrap();
+    let headline: serde_json::Value = serde_json::from_str(content_str).unwrap();
     assert_eq!(
-        json["id"], articles[2].id,
+        headline["id"], articles[2].id,
         "should receive the sports article, not the climate one"
     );
 }
@@ -542,7 +605,7 @@ async fn problem_details_404_format() {
 #[serial]
 async fn livez_always_returns_200() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/livez")).await.unwrap();
+    let resp = internal_app(pool).oneshot(get("/livez")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     assert_eq!(json["status"], "alive");
@@ -552,7 +615,7 @@ async fn livez_always_returns_200() {
 #[serial]
 async fn readyz_returns_ready_when_db_available() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/readyz")).await.unwrap();
+    let resp = internal_app(pool).oneshot(get("/readyz")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     assert_eq!(json["status"], "ready");
@@ -562,7 +625,7 @@ async fn readyz_returns_ready_when_db_available() {
 #[serial]
 async fn healthz_includes_sources_and_payments() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/healthz")).await.unwrap();
+    let resp = internal_app(pool).oneshot(get("/healthz")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let json = body_json(resp).await;
@@ -600,7 +663,7 @@ async fn well_known_payment_returns_service_info() {
 #[serial]
 async fn metrics_returns_counters() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/metrics")).await.unwrap();
+    let resp = internal_app(pool).oneshot(get("/metrics")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let json = body_json(resp).await;
@@ -618,7 +681,7 @@ async fn metrics_returns_counters() {
 #[serial]
 async fn responses_include_request_id_header() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/livez")).await.unwrap();
+    let resp = app(pool).oneshot(get("/.well-known/payment")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let request_id = resp.headers().get("x-request-id");
@@ -627,4 +690,170 @@ async fn responses_include_request_id_header() {
     assert!(!id_str.is_empty());
     // ULID is 26 characters
     assert_eq!(id_str.len(), 26, "x-request-id should be a 26-char ULID, got: {id_str}");
+}
+
+// ---------------------------------------------------------------------------
+// Paid SSE Stream — Session Payment Flow
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[serial]
+async fn paid_stream_returns_402_without_credential() {
+    let pool = setup_pool().await;
+
+    let resp = paid_app(pool).oneshot(get("/v1/headlines/stream")).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::PAYMENT_REQUIRED,
+        "paid stream should return 402 when no Authorization header is present"
+    );
+
+    // Must include WWW-Authenticate header with session challenge
+    let www_auth = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("402 response should include WWW-Authenticate header")
+        .to_str()
+        .unwrap();
+
+    // Parse the challenge to verify its structure
+    let challenge = mpp::protocol::core::headers::parse_www_authenticate(www_auth)
+        .expect("WWW-Authenticate header should be a valid MPP challenge");
+
+    assert_eq!(challenge.method.as_str(), "tempo", "challenge method should be 'tempo'");
+    assert_eq!(challenge.intent.as_str(), "session", "challenge intent should be 'session'");
+    assert!(!challenge.id.is_empty(), "challenge should have a non-empty ID");
+
+    // Decode the session request to verify pricing fields
+    let request: mpp::protocol::intents::SessionRequest =
+        challenge.request.decode().expect("challenge request should decode as SessionRequest");
+
+    assert_eq!(
+        request.amount,
+        "100", // default headline tick cost in base units
+        "session amount should match headline tick cost"
+    );
+    assert_eq!(
+        request.currency,
+        tremolo_server::payments::PATHUSD,
+        "session currency should be pathUSD"
+    );
+    assert_eq!(
+        request.recipient.as_deref(),
+        Some("0x742d35Cc6634C0532925a3b844Bc9e7595f1B0F2"),
+        "session recipient should match configured recipient"
+    );
+
+    // Body should be the JSON error payload
+    let json = body_json(resp).await;
+    assert_eq!(json["error"], "Payment Required");
+}
+
+#[tokio::test]
+#[serial]
+async fn paid_stream_session_challenge_includes_method_details() {
+    let pool = setup_pool().await;
+
+    let resp = paid_app(pool).oneshot(get("/v1/headlines/stream")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+    let www_auth = resp.headers().get("www-authenticate").unwrap().to_str().unwrap();
+    let challenge = mpp::protocol::core::headers::parse_www_authenticate(www_auth).unwrap();
+    let request: mpp::protocol::intents::SessionRequest = challenge.request.decode().unwrap();
+
+    // Verify Tempo-specific method details are populated
+    let details = request.method_details.expect("session challenge should include methodDetails");
+
+    let escrow = details.get("escrowContract").and_then(|v| v.as_str());
+    assert!(escrow.is_some(), "methodDetails should include escrowContract, got: {details}");
+
+    let chain_id = details.get("chainId").and_then(|v| v.as_u64());
+    assert_eq!(chain_id, Some(42431), "methodDetails should include chainId=42431");
+
+    // Verify unit_type is present (describes what each tick represents)
+    assert_eq!(
+        request.unit_type.as_deref(),
+        Some("headline"),
+        "session challenge should describe unit_type as 'headline'"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn paid_stream_rejects_invalid_credential() {
+    let pool = setup_pool().await;
+
+    // The credential format is: `Payment <params>` where params contain
+    // id="...", challenge="...", payload="...".
+    // extract_payment_scheme checks for "Payment " prefix (case insensitive).
+    // Provide something that passes the scheme check but fails parse_authorization.
+    let req = Request::builder()
+        .uri("/v1/headlines/stream")
+        .header("Authorization", "Payment id=\"bad\", challenge=\"bad\", payload=\"bad\"")
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = paid_app(pool).oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "invalid credential should be rejected with 400"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn paid_stream_search_returns_402_without_credential() {
+    let pool = setup_pool().await;
+    seed_articles(&pool).await;
+
+    let resp = paid_app(pool).oneshot(get("/v1/headlines/search?q=climate")).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::PAYMENT_REQUIRED,
+        "paid search should return 402 when no Authorization header is present"
+    );
+
+    let www_auth = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("402 response should include WWW-Authenticate header")
+        .to_str()
+        .unwrap();
+
+    let challenge = mpp::protocol::core::headers::parse_www_authenticate(www_auth).unwrap();
+    assert_eq!(challenge.method.as_str(), "tempo");
+    // Search uses charge intent, not session
+    assert_eq!(challenge.intent.as_str(), "charge", "search should use charge intent");
+}
+
+#[tokio::test]
+#[serial]
+async fn paid_mode_well_known_shows_payments_enabled() {
+    let pool = setup_pool().await;
+
+    let resp = paid_app(pool).oneshot(get("/.well-known/payment")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp).await;
+    assert!(
+        json["payments_enabled"].as_bool().unwrap(),
+        "well-known should report payments_enabled=true in paid mode"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn paid_mode_healthz_reports_configured() {
+    let pool = setup_pool().await;
+
+    let resp =
+        tremolo_server::internal_router(paid_state(pool)).oneshot(get("/healthz")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["payments"], "configured",
+        "healthz should report payments=configured in paid mode"
+    );
 }

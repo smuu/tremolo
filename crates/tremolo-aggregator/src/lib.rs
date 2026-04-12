@@ -1,4 +1,5 @@
 pub mod classifier;
+pub mod demo;
 pub mod fetcher;
 pub mod scheduler;
 

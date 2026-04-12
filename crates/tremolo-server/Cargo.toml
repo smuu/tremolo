@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+integration = []
+
 [dependencies]
 tremolo-core = { path = "../tremolo-core" }
 alloy = { workspace = true }
@@ -24,8 +27,13 @@ ulid = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
+hex = { workspace = true }
 http-body-util = { workspace = true }
+# Pinned to 0.12 because mpp 0.7's client feature requires reqwest 0.12.
+reqwest = { version = "0.12", features = ["json"] }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
 sqlx = { workspace = true }
+tempo-alloy = { workspace = true }
+tempo-primitives = { workspace = true }
 tower = { workspace = true }

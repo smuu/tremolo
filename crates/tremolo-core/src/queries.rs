@@ -28,6 +28,12 @@ pub async fn insert_article(pool: &PgPool, article: &Article) -> Result<bool, sq
     Ok(result.rows_affected() > 0)
 }
 
+/// Delete an article by its primary key, returning true if a row was removed.
+pub async fn delete_article_by_id(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM articles WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(result.rows_affected() > 0)
+}
+
 pub async fn get_article_by_id(pool: &PgPool, id: &str) -> Result<Option<Article>, sqlx::Error> {
     sqlx::query_as::<_, Article>(
         r#"
@@ -86,6 +92,25 @@ pub async fn search_articles(
     .bind(params.to)
     .fetch_all(pool)
     .await
+}
+
+/// Distinct topics across all ingested articles.
+pub async fn get_distinct_topics(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT unnest(topics) AS topic FROM articles ORDER BY topic")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|(t,)| t).collect())
+}
+
+/// Distinct regions across all ingested articles.
+pub async fn get_distinct_regions(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT region FROM articles WHERE region IS NOT NULL ORDER BY region",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(r,)| r).collect())
 }
 
 /// Get a single headline by ID (lightweight projection).

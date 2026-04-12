@@ -44,6 +44,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = shutdown_trigger.send(());
     });
 
+    if config.demo {
+        let demo_pool = pool.clone();
+        let demo_shutdown = shutdown_rx.clone();
+        let demo_metrics = metrics.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                tremolo_aggregator::demo::run(demo_pool, demo_metrics, demo_shutdown).await
+            {
+                tracing::error!(error = %e, "demo generator failed");
+            }
+        });
+        tracing::info!("demo mode enabled: fake headlines every ~10s");
+    }
+
     match config.mode {
         Mode::All => {
             tracing::info!("running aggregator + server");
