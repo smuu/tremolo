@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tremolo_core::PgPool;
 use tremolo_core::models::Source;
+use tremolo_core::{Metrics, PgPool};
 
 use crate::fetcher;
 
@@ -14,6 +15,7 @@ use crate::fetcher;
 pub async fn run(
     pool: PgPool,
     sources: Vec<Source>,
+    metrics: Arc<Metrics>,
     mut shutdown: watch::Receiver<()>,
 ) -> Result<(), reqwest::Error> {
     let client = fetcher::build_http_client()?;
@@ -24,7 +26,8 @@ pub async fn run(
             let pool = pool.clone();
             let client = client.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(poll_source(pool, client, source, shutdown))
+            let metrics = metrics.clone();
+            tokio::spawn(poll_source(pool, client, source, metrics, shutdown))
         })
         .collect();
 
@@ -44,6 +47,7 @@ async fn poll_source(
     pool: PgPool,
     client: reqwest::Client,
     source: Source,
+    metrics: Arc<Metrics>,
     mut shutdown: watch::Receiver<()>,
 ) {
     let mut interval =
@@ -66,7 +70,12 @@ async fn poll_source(
 
                 for article in &articles {
                     match tremolo_core::queries::insert_article(&pool, article).await {
-                        Ok(true) => inserted += 1,
+                        Ok(true) => {
+                            inserted += 1;
+                            metrics
+                                .articles_ingested
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         Ok(false) => {} // deduplicated
                         Err(e) => {
                             tracing::warn!(

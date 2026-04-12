@@ -153,6 +153,7 @@ async fn build_headline_generator(
     })?;
 
     let pool = state.pool.clone();
+    let metrics = state.metrics.clone();
     let topics = payments::parse_csv(query.topics.as_deref());
     let sources = payments::parse_csv(query.sources.as_deref());
     let region = query.region.clone();
@@ -182,6 +183,7 @@ async fn build_headline_generator(
                         }
 
                         if let Ok(json) = serde_json::to_string(&h) {
+                            metrics.headlines_streamed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             yield json;
                         }
                     }

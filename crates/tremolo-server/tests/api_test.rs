@@ -34,7 +34,15 @@ async fn setup_pool() -> PgPool {
 }
 
 fn app(pool: PgPool) -> axum::Router {
-    tremolo_server::router(tremolo_server::AppState { pool, payments: None })
+    tremolo_server::router(tremolo_server::AppState {
+        pool,
+        payments: None,
+        metrics: std::sync::Arc::new(tremolo_core::Metrics::default()),
+        network: tremolo_server::NetworkConfig {
+            rpc_url: "https://rpc.moderato.tempo.xyz".to_string(),
+            chain_id: 42431,
+        },
+    })
 }
 
 fn make_article(
@@ -106,9 +114,9 @@ fn get(uri: &str) -> Request<Body> {
 
 #[tokio::test]
 #[serial]
-async fn health_returns_ok() {
+async fn healthz_returns_ok() {
     let pool = setup_pool().await;
-    let resp = app(pool).oneshot(get("/health")).await.unwrap();
+    let resp = app(pool).oneshot(get("/healthz")).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
@@ -314,7 +322,7 @@ async fn get_article_not_found_returns_404() {
     let json = body_json(resp).await;
     assert_eq!(json["status"], 404);
     assert_eq!(json["title"], "Not Found");
-    assert!(json["detail"].as_str().unwrap().contains("nonexistent-12345"));
+    assert!(json["detail"].as_str().unwrap().contains("article not found"));
 }
 
 // ---------------------------------------------------------------------------
@@ -523,5 +531,100 @@ async fn problem_details_404_format() {
     assert_eq!(json["type"], "about:blank");
     assert_eq!(json["title"], "Not Found");
     assert_eq!(json["status"], 404);
-    assert!(json["detail"].as_str().unwrap().contains("does-not-exist"));
+    assert!(json["detail"].as_str().unwrap().contains("article not found"));
+}
+
+// ---------------------------------------------------------------------------
+// Livez / Readyz / Enhanced Health
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[serial]
+async fn livez_always_returns_200() {
+    let pool = setup_pool().await;
+    let resp = app(pool).oneshot(get("/livez")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["status"], "alive");
+}
+
+#[tokio::test]
+#[serial]
+async fn readyz_returns_ready_when_db_available() {
+    let pool = setup_pool().await;
+    let resp = app(pool).oneshot(get("/readyz")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["status"], "ready");
+}
+
+#[tokio::test]
+#[serial]
+async fn healthz_includes_sources_and_payments() {
+    let pool = setup_pool().await;
+    let resp = app(pool).oneshot(get("/healthz")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp).await;
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["database"], "connected");
+    assert_eq!(json["payments"], "free_mode");
+    assert!(json["sources"].is_array());
+}
+
+// ---------------------------------------------------------------------------
+// Well-Known Payment
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[serial]
+async fn well_known_payment_returns_service_info() {
+    let pool = setup_pool().await;
+    let resp = app(pool).oneshot(get("/.well-known/payment")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp).await;
+    assert_eq!(json["service"], "tremolo");
+    assert_eq!(json["version"], "1.0");
+    assert!(!json["payments_enabled"].as_bool().unwrap());
+    assert!(json["endpoints"].is_array());
+    assert_eq!(json["endpoints"].as_array().unwrap().len(), 3);
+    assert_eq!(json["network"]["chain_id"], 42431);
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[serial]
+async fn metrics_returns_counters() {
+    let pool = setup_pool().await;
+    let resp = app(pool).oneshot(get("/metrics")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp).await;
+    assert_eq!(json["articles_ingested"], 0);
+    assert_eq!(json["searches_served"], 0);
+    assert_eq!(json["headlines_streamed"], 0);
+    assert_eq!(json["payments_received"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// Request ID Header
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[serial]
+async fn responses_include_request_id_header() {
+    let pool = setup_pool().await;
+    let resp = app(pool).oneshot(get("/livez")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let request_id = resp.headers().get("x-request-id");
+    assert!(request_id.is_some(), "response should include x-request-id header");
+    let id_str = request_id.unwrap().to_str().unwrap();
+    assert!(!id_str.is_empty());
+    // ULID is 26 characters
+    assert_eq!(id_str.len(), 26, "x-request-id should be a 26-char ULID, got: {id_str}");
 }

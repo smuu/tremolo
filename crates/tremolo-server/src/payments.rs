@@ -17,9 +17,6 @@ use crate::PaymentState;
 use crate::error::ProblemDetails;
 use tremolo_core::config::TremoloConfig;
 
-/// Tempo Moderato testnet escrow contract address.
-const MODERATO_ESCROW: &str = "0xe1c4d3dce17bc111181ddf716f75bae49e61a336";
-
 /// Type alias for the fully configured payment handler.
 pub type PaymentHandler = Mpp<
     TempoChargeMethod<mpp::server::TempoProvider>,
@@ -96,20 +93,19 @@ pub fn init_payments(config: &TremoloConfig) -> Option<(PaymentHandler, Arc<Sess
         }
     };
 
-    let base = Mpp::create(
-        tempo(TempoConfig { recipient }).rpc_url("https://rpc.moderato.tempo.xyz").fee_payer(true),
-    )
-    .inspect_err(|e| tracing::error!(error = %e, "failed to create MPP handler"))
-    .ok()?;
+    let base =
+        Mpp::create(tempo(TempoConfig { recipient }).rpc_url(&config.rpc_url).fee_payer(true))
+            .inspect_err(|e| tracing::error!(error = %e, "failed to create MPP handler"))
+            .ok()?;
 
     let store = Arc::new(SessionChannelStore::new());
 
-    let provider = mpp::server::tempo_provider("https://rpc.moderato.tempo.xyz")
+    let provider = mpp::server::tempo_provider(&config.rpc_url)
         .inspect_err(|e| tracing::error!(error = %e, "failed to create Tempo provider"))
         .ok()?;
 
-    let chain_id = mpp::tempo::MODERATO_CHAIN_ID;
-    let escrow: Address = MODERATO_ESCROW.parse().ok()?;
+    let chain_id = config.chain_id;
+    let escrow: Address = config.escrow_address.parse().ok()?;
 
     let session_method = TempoSessionMethod::new(
         provider,

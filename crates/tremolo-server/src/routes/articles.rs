@@ -11,14 +11,20 @@ pub async fn get_article(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ProblemDetails> {
-    payments::charge_or_free(
+    let result = payments::charge_or_free(
         &state.payments,
         &headers,
         payments::ARTICLE_CHARGE,
         "Full article content",
         || fetch_article(&state, &id),
     )
-    .await
+    .await?;
+
+    if result.status().is_success() {
+        state.metrics.record_served(&state.metrics.articles_served, state.payments.is_some());
+    }
+
+    Ok(result)
 }
 
 async fn fetch_article(state: &AppState, id: &str) -> Result<Response, ProblemDetails> {
@@ -29,6 +35,6 @@ async fn fetch_article(state: &AppState, id: &str) -> Result<Response, ProblemDe
 
     match article {
         Some(a) => Ok(axum::Json(serde_json::json!({ "data": a })).into_response()),
-        None => Err(ProblemDetails::not_found(format!("article {id} not found"))),
+        None => Err(ProblemDetails::not_found("article not found")),
     }
 }

@@ -5695,6 +5695,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "tremolo-core",
+ "ulid",
 ]
 
 [[package]]

@@ -25,14 +25,20 @@ pub async fn search(
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Result<Response, ProblemDetails> {
-    payments::charge_or_free(
+    let result = payments::charge_or_free(
         &state.payments,
         &headers,
         payments::SEARCH_CHARGE,
         "Full-text headline search",
         || execute_search(&state, &query),
     )
-    .await
+    .await?;
+
+    if result.status().is_success() {
+        state.metrics.record_served(&state.metrics.searches_served, state.payments.is_some());
+    }
+
+    Ok(result)
 }
 
 async fn execute_search(state: &AppState, query: &SearchQuery) -> Result<Response, ProblemDetails> {

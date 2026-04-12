@@ -33,6 +33,10 @@ All configuration is via environment variables. No CLI flags or config files.
 |---|---|---|---|
 | `TREMOLO_DATABASE_URL` | Yes | — | PostgreSQL connection string |
 | `TREMOLO_MODE` | No | `all` | Run mode: `all`, `aggregator`, or `server` |
+| `TREMOLO_ADDR` | No | `0.0.0.0:3000` | Address the API server binds to |
+| `TREMOLO_RPC_URL` | No | `https://rpc.moderato.tempo.xyz` | Tempo RPC endpoint |
+| `TREMOLO_CHAIN_ID` | No | `42431` | Tempo chain ID |
+| `TREMOLO_ESCROW_ADDRESS` | No | `0xe1c4...a336` | Tempo escrow contract address |
 | `MPP_SECRET_KEY` | No* | — | MPP payment secret key (required for payment features) |
 | `TREMOLO_RECIPIENT` | No* | — | Payment recipient address on Tempo |
 | `RUST_LOG` | No | — | Log filter (e.g. `tremolo=debug,sqlx=warn`) |
@@ -83,6 +87,26 @@ cargo test --workspace
 # Check formatting
 cargo fmt --check
 ```
+
+## API Endpoints
+
+### Paid (MPP-gated)
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/v1/headlines/stream` | GET | SSE headline stream, metered per headline |
+| `/v1/headlines/search` | GET | Full-text search across ingested headlines |
+| `/v1/articles/{id}` | GET | Retrieve full article content by ID |
+
+### Operational
+
+| Endpoint | Description |
+|---|---|
+| `/livez` | Liveness probe — always 200 if the process is running |
+| `/readyz` | Readiness probe — 200 when DB is reachable |
+| `/healthz` | Detailed health: DB status, feed freshness, MPP status, metrics |
+| `/metrics` | Application counters (articles ingested/served, searches, payments) |
+| `/.well-known/payment` | MPP service discovery: pricing, network info, endpoint descriptions |
 
 ## Database
 

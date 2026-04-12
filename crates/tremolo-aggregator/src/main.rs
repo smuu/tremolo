@@ -30,7 +30,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = shutdown_tx.send(());
     });
 
-    tremolo_aggregator::scheduler::run(pool, sources, shutdown_rx).await?;
+    let metrics = std::sync::Arc::new(tremolo_core::Metrics::default());
+    tremolo_aggregator::scheduler::run(pool, sources, metrics, shutdown_rx).await?;
 
     tracing::info!("tremolo-aggregator stopped");
     Ok(())
