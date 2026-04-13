@@ -113,7 +113,7 @@ fn make_article(
 ) -> Article {
     Article {
         id: id.to_string(),
-        source_id: "bbc".to_string(),
+        source_id: "bbc-world".to_string(),
         title: title.to_string(),
         body: Some(body.to_string()),
         body_type: "summary".to_string(),

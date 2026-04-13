@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
-use rand::prelude::SeedableRng;
+use rand::SeedableRng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -153,12 +153,12 @@ const BODIES: &[&str] = &[
 ];
 
 #[cfg(test)]
-fn generate_article(rng: &mut rand::rngs::StdRng) -> Article {
+fn generate_article(rng: &mut impl rand::Rng) -> Article {
     let title = *HEADLINES.choose(rng).expect("headlines not empty");
     generate_article_with_title(rng, title)
 }
 
-fn generate_article_with_title(rng: &mut rand::rngs::StdRng, title: &str) -> Article {
+fn generate_article_with_title(rng: &mut impl rand::Rng, title: &str) -> Article {
     let id = ulid::Ulid::new().to_string();
     let url = format!("https://demo.tremolo.news/{id}");
     let url_hash = hex::encode(Sha256::digest(format!("demo:{id}").as_bytes()));
@@ -195,7 +195,7 @@ pub async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("demo fake-news generator started (interval=60s)");
     let mut interval = tokio::time::interval(INTERVAL);
-    let mut rng = rand::rngs::StdRng::from_os_rng();
+    let mut rng = rand::rngs::StdRng::from_rng(&mut rand::rng());
 
     // Shuffle headlines and cycle through them in order.
     // Each new article replaces the previous one (by tracked ID).
@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn generated_articles_have_unique_hashes() {
-        let mut rng = rand::rngs::StdRng::from_os_rng();
+        let mut rng = rand::rngs::StdRng::from_rng(&mut rand::rng());
         let a1 = generate_article(&mut rng);
         let a2 = generate_article(&mut rng);
         assert_ne!(a1.url_hash, a2.url_hash);
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn generated_articles_have_valid_fields() {
-        let mut rng = rand::rngs::StdRng::from_os_rng();
+        let mut rng = rand::rngs::StdRng::from_rng(&mut rand::rng());
         let article = generate_article(&mut rng);
         assert_eq!(article.source_id, SOURCE_ID);
         assert!(!article.title.is_empty());

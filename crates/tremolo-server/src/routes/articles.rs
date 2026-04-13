@@ -14,7 +14,7 @@ pub async fn get_article(
     let result = payments::charge_or_free(
         &state.payments,
         &headers,
-        payments::ARTICLE_CHARGE,
+        &state.pricing.article_charge,
         "Full article content",
         || fetch_article(&state, &id),
     )

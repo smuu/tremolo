@@ -471,7 +471,7 @@ async fn seed_articles(pool: &PgPool) -> Vec<String> {
     let articles = vec![
         tremolo_core::models::Article {
             id: "integ-1".to_string(),
-            source_id: "bbc".to_string(),
+            source_id: "bbc-world".to_string(),
             title: "Scientists discover new climate research method".to_string(),
             body: Some("A breakthrough in climate science research".to_string()),
             body_type: "summary".to_string(),
@@ -484,7 +484,7 @@ async fn seed_articles(pool: &PgPool) -> Vec<String> {
         },
         tremolo_core::models::Article {
             id: "integ-2".to_string(),
-            source_id: "bbc".to_string(),
+            source_id: "bbc-world".to_string(),
             title: "Economy rebounds as markets rally".to_string(),
             body: Some("Stock markets reach new highs".to_string()),
             body_type: "summary".to_string(),

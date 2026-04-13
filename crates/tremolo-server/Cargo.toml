@@ -29,7 +29,7 @@ ulid = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
 http-body-util = { workspace = true }
-# Pinned to 0.12 because mpp 0.7's client feature requires reqwest 0.12.
+# Pinned to 0.12 because mpp 0.9's client feature requires reqwest 0.12.
 reqwest = { version = "0.12", features = ["json"] }
 serde_json = { workspace = true }
 serial_test = { workspace = true }

@@ -138,21 +138,21 @@ async fn deduplicates_on_second_poll() {
 async fn updates_last_polled_at() {
     let pool = setup_pool().await;
 
-    // Use the seed source "bbc" which exists from migration.
+    // Use a seed source which exists from migration (0004 reseeded bbc → bbc-world).
     let sources = tremolo_core::sources::get_enabled_sources(&pool).await.unwrap();
-    let bbc = sources.iter().find(|s| s.id == "bbc").expect("bbc source should exist");
+    let source = sources.iter().find(|s| s.id == "bbc-world").expect("bbc-world source should exist");
 
-    assert!(bbc.last_polled_at.is_none(), "last_polled_at should be null initially");
+    assert!(source.last_polled_at.is_none(), "last_polled_at should be null initially");
 
     let before = Utc::now();
-    tremolo_core::sources::update_last_polled_at(&pool, &bbc.id).await.unwrap();
+    tremolo_core::sources::update_last_polled_at(&pool, &source.id).await.unwrap();
     let after = Utc::now();
 
     // Re-fetch and verify
     let updated = tremolo_core::sources::get_enabled_sources(&pool).await.unwrap();
-    let bbc_updated = updated.iter().find(|s| s.id == "bbc").unwrap();
+    let source_updated = updated.iter().find(|s| s.id == "bbc-world").unwrap();
 
-    let polled_at = bbc_updated.last_polled_at.expect("last_polled_at should be set");
+    let polled_at = source_updated.last_polled_at.expect("last_polled_at should be set");
     // Allow 2s tolerance: DB uses transaction-time now() which may differ from OS clock.
     let tolerance = chrono::Duration::seconds(2);
     assert!(
